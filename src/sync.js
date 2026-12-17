@@ -176,6 +176,7 @@ const INACTIVE_GROUPS = {
   suspended: 'Suspended',
 };
 
+/** Returns the ids of teams whose roster couldn't be loaded, so the caller can try again soon. */
 export async function syncPlayers(db, season, { rosters }) {
   const page = (n) => getJson(`${ATHLETES}?season=${season}&seasontype=2&isqualified=false&limit=500&page=${n}`);
   const first = await page(1);
@@ -183,6 +184,7 @@ export async function syncPlayers(db, season, { rosters }) {
     Array.from({ length: (first.pagination?.pages ?? 1) - 1 }, (_, i) => page(i + 2)));
   const names = Object.fromEntries((first.categories ?? []).map((c) => [c.name, c.names]));
 
+  const failed = [];
   const players = new Map();
   for (const { athlete, categories } of [first, ...rest].flatMap((p) => p.athletes ?? [])) {
     const pos = POSITIONS[athlete.position?.abbreviation];
@@ -196,8 +198,15 @@ export async function syncPlayers(db, season, { rosters }) {
   if (rosters) {
     // Rosters are the authority on who plays where today, and on injuries.
     const alive = db.prepare("SELECT id FROM teams WHERE season = ? AND status != 'out'").all(season);
-    const loaded = await Promise.all(alive.map(async ({ id }) =>
-      [id, await getJson(`${SITE}/teams/${id}/roster`)]));
+    const loaded = [];
+    await Promise.all(alive.map(async ({ id }) => {
+      try {
+        loaded.push([id, await getJson(`${SITE}/teams/${id}/roster`)]);
+      } catch {
+        failed.push(id); // this team falls back to the season stats feed
+      }
+    }));
+    if (failed.length > alive.length / 2) throw new Error('Could not load most team rosters');
     const rostered = new Set();
     for (const [teamId, roster] of loaded) {
       for (const group of roster.athletes ?? []) {
@@ -217,9 +226,9 @@ export async function syncPlayers(db, season, { rosters }) {
       }
     }
     // Released players still list their old team in the stats feed.
-    const aliveIds = new Set(alive.map((t) => t.id));
+    const loadedIds = new Set(loaded.map(([id]) => id));
     for (const [id, p] of players) {
-      if (aliveIds.has(p.teamId) && !rostered.has(id)) p.teamId = '';
+      if (loadedIds.has(p.teamId) && !rostered.has(id)) p.teamId = '';
     }
   }
 
@@ -244,6 +253,7 @@ export async function syncPlayers(db, season, { rosters }) {
       save.run(season, id, p.name, normalizeName(p.name), p.pos, p.teamId, p.headshot, p.injury, p.ppg, p.games);
     }
   });
+  return failed;
 }
 
 // ---------- box scores ----------
@@ -355,8 +365,9 @@ export function startLiveSync(db, log = console) {
       }
       if (now - playersAt >= 3 * HOUR) {
         await syncTeams(db, season);
-        await syncPlayers(db, season, { rosters: true });
-        playersAt = now;
+        const failed = await syncPlayers(db, season, { rosters: true });
+        playersAt = failed.length ? now - 3 * HOUR + 5 * MINUTE : now;
+        if (failed.length) log.error(`[sync] ${failed.length} team roster(s) unavailable, using season stats for now (will retry)`);
       }
       if (gamesDue) await syncStats(db, season);
     } catch (err) {

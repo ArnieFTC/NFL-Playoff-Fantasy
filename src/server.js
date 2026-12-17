@@ -167,10 +167,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const db = openDb(process.env.DB_PATH ?? join(ROOT, 'data', 'game.db'));
   const port = Number(process.env.PORT ?? 3000);
   const app = createApp(db);
-  app.listen(port, () => console.log(`Playoff Fantasy is running at http://localhost:${port}`));
+  app.listen(port, () => console.log(`Playoff Fantasy is running at http://localhost:${port}\nKeep this window open while you play. Press Ctrl+C to stop.`));
   const sync = startLiveSync(db);
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {
+      console.log('Playoff Fantasy stopped.');
       sync.stop();
       app.closeAllConnections();
       app.close(() => { db.close(); process.exit(0); });
