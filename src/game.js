@@ -1,7 +1,7 @@
 // League rules: who can pick what, when lineups lock, and how standings add up.
 import { randomInt } from 'node:crypto';
 import { transaction } from './db.js';
-import { ROUNDS, SLOTS, finalPoints } from './rules.js';
+import { ROUNDS, SCORING, SLOTS, finalPoints, readScoring, scoreStats } from './rules.js';
 
 export class GameError extends Error {
   constructor(message, status = 400) {
@@ -61,11 +61,11 @@ export function getLeague(db, id, userId) {
 }
 
 function requireOwner(league, userId) {
-  if (league.owner_id !== userId) throw new GameError('Only the league owner can do that.', 403);
+  if (league.owner_id !== userId) throw new GameError('Only the commissioner can do that.', 403);
 }
 
 export function removeMember(db, league, actorId, memberId) {
-  if (memberId === league.owner_id) throw new GameError("The owner can't leave. Delete the league instead.");
+  if (memberId === league.owner_id) throw new GameError("The commissioner can't leave. Delete the league instead.");
   if (actorId !== memberId) requireOwner(league, actorId);
   db.prepare('DELETE FROM members WHERE league_id = ? AND user_id = ?').run(league.id, memberId);
 }
@@ -73,6 +73,23 @@ export function removeMember(db, league, actorId, memberId) {
 export function deleteLeague(db, league, userId) {
   requireOwner(league, userId);
   db.prepare('DELETE FROM leagues WHERE id = ?').run(league.id);
+}
+
+/** A league's full scoring: the defaults plus whatever its commissioner changed. */
+export const leagueScoring = (league) => ({ ...SCORING, ...JSON.parse(league.scoring ?? '{}') });
+
+/** Frozen at lock, so nobody can move the goalposts once scores are coming in. */
+export function saveScoring(db, league, userId, input, now = Date.now()) {
+  requireOwner(league, userId);
+  if (lockState(db, league, now).locked) throw new GameError('Scoring is locked. The playoffs have started.', 409);
+  let changes;
+  try {
+    changes = readScoring(input);
+  } catch (err) {
+    throw new GameError(err.message);
+  }
+  db.prepare('UPDATE leagues SET scoring = ? WHERE id = ?')
+    .run(Object.keys(changes).length ? JSON.stringify(changes) : null, league.id);
 }
 
 /** Replay leagues: the owner reveals one round at a time. `from` stops a double click skipping a round. */
@@ -102,13 +119,21 @@ export function lockState(db, league, now = Date.now()) {
 
 // ---------- lineups ----------
 
+const perGame = (player, scoring) => (player.games
+  ? Math.round((scoreStats(JSON.parse(player.season_stats ?? '[]'), scoring).raw / player.games) * 10) / 10 : 0);
+
+/** Everyone on an NFL team. `out` marks players who can't be picked because their team is eliminated. */
 export function getPool(db, league) {
+  const scoring = leagueScoring(league);
   return db.prepare(`
-    SELECT p.id, p.name, p.pos, p.headshot, p.injury, p.ppg, t.id AS teamId, t.points_against AS allowed
+    SELECT p.id, p.name, p.pos, p.headshot, p.injury, p.games, p.season_stats,
+      t.id AS teamId, t.points_against AS allowed, t.status
     FROM players p JOIN teams t ON t.season = p.season AND t.id = p.team_id
-    WHERE p.season = ? AND t.status != 'out'
-      AND (p.pos = 'DEF' OR p.games > 0 OR p.injury IS NULL)
-    ORDER BY p.ppg DESC, t.points_against, p.name`).all(league.season);
+    WHERE p.season = ? AND (p.pos = 'DEF' OR p.games > 0 OR p.injury IS NULL)`).all(league.season)
+    .map(({ games, season_stats, status, ...p }) => ({
+      ...p, ppg: perGame({ games, season_stats }, scoring), out: status === 'out',
+    }))
+    .sort((a, b) => b.ppg - a.ppg || a.allowed - b.allowed || a.name.localeCompare(b.name));
 }
 
 export function saveLineup(db, league, userId, lineup, now = Date.now()) {
@@ -169,7 +194,7 @@ function leagueContext(db, league) {
       if (g.winner && g.winner !== id) lostIn.set(id, g.round);
     }
   }
-  return { games, teams, gameOf, lostIn, lastRound: league.mode === 'replay' ? league.revealed : 4 };
+  return { games, teams, gameOf, lostIn, scoring: leagueScoring(league), lastRound: league.mode === 'replay' ? league.revealed : 4 };
 }
 
 /**
@@ -181,7 +206,7 @@ function leagueContext(db, league) {
 function playerCard(db, league, ctx, playerId) {
   const p = db.prepare('SELECT * FROM players WHERE season = ? AND id = ?').get(league.season, playerId);
   const team = ctx.teams.get(p.team_id);
-  const rows = new Map(db.prepare('SELECT round, raw, items FROM stats WHERE season = ? AND player_id = ? AND round <= ?')
+  const rows = new Map(db.prepare('SELECT round, stats FROM game_stats WHERE season = ? AND player_id = ? AND round <= ?')
     .all(league.season, playerId, ctx.lastRound).map((r) => [r.round, r]));
   const lost = ctx.lostIn.get(p.team_id) ?? Infinity;
   const missed = !team || team.status === 'out';
@@ -189,9 +214,10 @@ function playerCard(db, league, ctx, playerId) {
     const game = ctx.gameOf.get(`${p.team_id}|${round}`);
     const row = rows.get(round);
     if (row) {
+      const { raw, items } = scoreStats(JSON.parse(row.stats), ctx.scoring);
       return {
         status: game?.state === 'in' ? 'live' : 'final',
-        raw: row.raw, points: finalPoints(row.raw, round), items: JSON.parse(row.items),
+        raw, points: finalPoints(raw, round, ctx.scoring), items,
       };
     }
     if (missed || round > lost) return { status: 'out', points: 0 };
@@ -201,8 +227,7 @@ function playerCard(db, league, ctx, playerId) {
     return { status: 'upcoming', points: 0 };
   });
   return {
-    id: p.id, name: p.name, pos: p.pos, teamId: p.team_id, headshot: p.headshot, injury: p.injury, ppg: p.ppg,
-    allowed: p.pos === 'DEF' ? team?.points_against ?? null : null,
+    id: p.id, name: p.name, pos: p.pos, teamId: p.team_id, headshot: p.headshot, injury: p.injury,
     alive: !missed && lost === Infinity, missed,
     rounds, total: rounds.reduce((sum, r) => sum + r.points, 0),
   };
@@ -239,7 +264,7 @@ export function getLeagueView(db, league, userId, now = Date.now()) {
   const finished = ctx.games.some((g) => g.round === 4 && g.state === 'post');
   return {
     id: league.id, name: league.name, code: league.code, season: league.season, mode: league.mode,
-    ownerId: league.owner_id, revealed: league.revealed, ...lock, finished,
+    scoring: ctx.scoring, ownerId: league.owner_id, revealed: league.revealed, ...lock, finished,
     live: ctx.games.some((g) => g.state === 'in'),
     entries, games: ctx.games,
     teams: Object.fromEntries([...ctx.teams.values()].map((t) => [t.id, {

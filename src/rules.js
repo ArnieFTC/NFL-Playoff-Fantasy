@@ -1,10 +1,10 @@
-// Every number that decides who wins lives in this file.
+// The default rules. Each league's commissioner can change the scoring values for their league.
 
 export const ROUNDS = [
-  { round: 1, name: 'Wild Card', multiplier: 1 },
-  { round: 2, name: 'Divisional', multiplier: 2 },
-  { round: 3, name: 'Conference Championship', multiplier: 3 },
-  { round: 4, name: 'Super Bowl', multiplier: 4 },
+  { round: 1, name: 'Wild Card' },
+  { round: 2, name: 'Divisional' },
+  { round: 3, name: 'Conference Championship' },
+  { round: 4, name: 'Super Bowl' },
 ];
 
 export const SLOTS = [
@@ -19,45 +19,84 @@ export const SLOTS = [
   { id: 'K', label: 'K', eligible: ['K'] },
 ];
 
-export const SCORING = {
-  passYard: 0.04, // 1 point per 25 yards
-  passTD: 4,
-  interception: -2,
-  rushYard: 0.1, // 1 point per 10 yards
-  rushTD: 6,
-  reception: 1, // full PPR
-  recYard: 0.1,
-  recTD: 6,
-  returnTD: 6,
-  ownFumbleTD: 6,
-  twoPoint: 2,
-  fumbleLost: -2,
+export const SCORING_GROUPS = [
+  { title: 'Passing', fields: [
+    { key: 'passYard', label: 'Each yard', value: 0.04 }, // 1 point per 25 yards
+    { key: 'passTD', label: 'Touchdown', value: 4 },
+    { key: 'interception', label: 'Interception', value: -2 },
+  ] },
+  { title: 'Rushing', fields: [
+    { key: 'rushYard', label: 'Each yard', value: 0.1 },
+    { key: 'rushTD', label: 'Touchdown', value: 6 },
+  ] },
+  { title: 'Receiving', fields: [
+    { key: 'reception', label: 'Catch', value: 1 }, // full PPR
+    { key: 'recYard', label: 'Each yard', value: 0.1 },
+    { key: 'recTD', label: 'Touchdown', value: 6 },
+  ] },
+  { title: 'Anyone', fields: [
+    { key: 'twoPoint', label: '2-point conversion', value: 2 },
+    { key: 'fumbleLost', label: 'Lost fumble', value: -2 },
+    { key: 'returnTD', label: 'Kick or punt return touchdown', value: 6 },
+    { key: 'ownFumbleTD', label: 'Own fumble recovered for a touchdown', value: 6 },
+  ] },
+  { title: 'Kicker', fields: [
+    { key: 'fieldGoalYard', label: 'Field goal, each yard', value: 0.1 }, // a 47-yarder is 4.7
+    { key: 'extraPoint', label: 'Extra point', value: 1 },
+    { key: 'missedFieldGoal', label: 'Missed field goal', value: -1 }, // blocked ones included
+    { key: 'missedExtraPoint', label: 'Missed extra point', value: -1 },
+  ] },
+  { title: 'Defense and special teams', fields: [
+    { key: 'defSack', label: 'Sack', value: 1 },
+    { key: 'defInterception', label: 'Interception', value: 2 },
+    { key: 'defFumbleRecovery', label: 'Fumble recovery', value: 2 },
+    { key: 'defTD', label: 'Touchdown', value: 6 },
+    { key: 'defSafety', label: 'Safety', value: 2 },
+    { key: 'defBlockedKick', label: 'Blocked kick', value: 2 },
+    { key: 'defTwoPointReturn', label: '2-point return', value: 2 },
+  ] },
+  { title: 'Defense: points allowed', fields: [
+    { key: 'defShutout', label: 'Shutout', value: 10 },
+    { key: 'defPointAllowed', label: 'Each point allowed', value: -0.4 },
+    { key: 'defAllowedMinimum', label: 'Lowest it can go', value: -4 }, // reached at 35 allowed
+  ] },
+  { title: 'Round multipliers', fields: ROUNDS.map(({ round, name }) =>
+    ({ key: `round${round}`, label: name, value: round, min: 0, max: 20 })) },
+];
 
-  fieldGoalYard: 0.1, // yardage divided by 10, so a 47-yarder is 4.7
-  extraPoint: 1,
-  missedKick: -1, // field goal or extra point, blocked ones included
+const FIELDS = SCORING_GROUPS.flatMap((g) => g.fields);
+export const SCORING = Object.fromEntries(FIELDS.map((f) => [f.key, f.value]));
 
-  defSack: 1,
-  defInterception: 2,
-  defFumbleRecovery: 2,
-  defTD: 6, // any defensive or special teams touchdown
-  defSafety: 2,
-  defBlockedKick: 2,
-  defTwoPointReturn: 2,
-  defShutout: 10, // what a defense starts with...
-  defPointAllowed: -0.4, // ...and loses for every point allowed...
-  defAllowedMinimum: -4, // ...down to this, reached at 35 allowed
-};
+/** Check a commissioner's settings. Returns only the values that differ from the defaults. */
+export function readScoring(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new RangeError('Those settings are not valid.');
+  const changes = {};
+  for (const { key, label, value, min = -100, max = 100 } of FIELDS) {
+    const n = input[key] ?? value;
+    if (typeof n !== 'number' || !Number.isFinite(n) || n < min || n > max) {
+      throw new RangeError(`${label} needs a number from ${min} to ${max}.`);
+    }
+    const rounded = Math.round(n * 1000) / 1000;
+    if (rounded !== value) changes[key] = rounded;
+  }
+  return changes;
+}
 
 // Float maths can leave 12.999999999 where 13 was meant, which would floor to 12.
 const clean = (n) => Math.round(n * 1e6) / 1e6;
 
-/** Apply the round multiplier, then round down to a whole number. */
-export function finalPoints(raw, round) {
-  return Math.floor(clean(raw * ROUNDS[round - 1].multiplier));
+function statPoints({ key, n }, scoring) {
+  if (key === 'defPointAllowed') {
+    return Math.max(scoring.defAllowedMinimum, scoring.defShutout + n * scoring.defPointAllowed);
+  }
+  return n * scoring[key];
 }
 
-export const pointsAllowedScore = (allowed) =>
-  Math.max(SCORING.defAllowedMinimum, clean(SCORING.defShutout + allowed * SCORING.defPointAllowed));
+/** Price a list of { key, n } stats with one league's scoring. */
+export function scoreStats(stats, scoring = SCORING) {
+  const items = stats.map((s) => ({ label: s.label, pts: clean(statPoints(s, scoring)) }));
+  return { items, raw: clean(items.reduce((total, item) => total + item.pts, 0)) };
+}
 
-export const sumItems = (items) => clean(items.reduce((total, item) => total + item.pts, 0));
+/** Apply the round multiplier, then round down to a whole number. */
+export const finalPoints = (raw, round, scoring = SCORING) => Math.floor(clean(raw * scoring[`round${round}`]));

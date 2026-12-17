@@ -29,6 +29,7 @@ export function openDb(path) {
       season INTEGER NOT NULL,
       mode TEXT NOT NULL CHECK (mode IN ('live', 'replay')),
       revealed INTEGER NOT NULL DEFAULT 0, -- replay leagues: rounds played so far
+      scoring TEXT, -- JSON of the values this league changed from the defaults
       created INTEGER NOT NULL
     );
     CREATE TABLE IF NOT EXISTS members (
@@ -59,7 +60,8 @@ export function openDb(path) {
       season INTEGER NOT NULL, id TEXT NOT NULL,
       name TEXT NOT NULL, name_key TEXT NOT NULL,
       pos TEXT NOT NULL, team_id TEXT NOT NULL,
-      headshot TEXT, injury TEXT, ppg REAL, games INTEGER,
+      headshot TEXT, injury TEXT, games INTEGER,
+      season_stats TEXT, -- JSON list of { key, n } regular season totals
       PRIMARY KEY (season, id)
     );
     CREATE TABLE IF NOT EXISTS games (
@@ -71,14 +73,21 @@ export function openDb(path) {
       stats_at INTEGER, stats_final INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (season, id)
     );
-    CREATE TABLE IF NOT EXISTS stats (
+    CREATE TABLE IF NOT EXISTS game_stats (
       season INTEGER NOT NULL, game_id TEXT NOT NULL, player_id TEXT NOT NULL,
-      round INTEGER NOT NULL, team_id TEXT NOT NULL, raw REAL NOT NULL, items TEXT NOT NULL,
+      round INTEGER NOT NULL, team_id TEXT NOT NULL,
+      stats TEXT NOT NULL, -- JSON list of { key, label, n }
       PRIMARY KEY (season, game_id, player_id)
     );
-    CREATE INDEX IF NOT EXISTS stats_player ON stats (season, player_id, round);
+    CREATE INDEX IF NOT EXISTS game_stats_player ON game_stats (season, player_id, round);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    DROP TABLE IF EXISTS stats; -- replaced by game_stats, refilled on the next sync
   `);
+  // Databases made before these columns existed
+  for (const [table, column] of [['leagues', 'scoring'], ['players', 'season_stats']]) {
+    const exists = db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = ?`).get(column);
+    if (!exists) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+  }
   return db;
 }
 

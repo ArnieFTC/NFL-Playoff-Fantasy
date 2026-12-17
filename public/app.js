@@ -142,9 +142,10 @@ function shell(...content) {
 
 // ---------- welcome ----------
 
-const climb = () => h('ol', { class: 'climb', 'aria-label': 'Points multiplier by round' },
+const multiplier = (i) => `${view.league.scoring[`round${i + 1}`]}x`;
+const climb = (scoring = me.rules.SCORING) => h('ol', { class: 'climb', 'aria-label': 'Points multiplier by round' },
   ROUND_LABELS.map((name, i) => h('li', { class: `r${i + 1}` },
-    h('strong', {}, `${i + 1}x`), h('span', {}, name))));
+    h('strong', {}, `${scoring[`round${i + 1}`]}x`), h('span', {}, name))));
 
 function showWelcome(invite) {
   let mode = 'signup';
@@ -284,10 +285,15 @@ function scheduleRefresh(current) {
       const fresh = await api('GET', `/leagues/${league.id}`);
       if (current !== page) return;
       const wasLocked = view.league.locked;
+      const rescored = JSON.stringify(fresh.scoring) !== JSON.stringify(view.league.scoring);
+      if (rescored && !fresh.locked) {
+        view.pool = await api('GET', `/leagues/${league.id}/pool`);
+        if (current !== page) return;
+      }
       // Keep the editor's own copy of the lineup: it may be ahead of this response.
       if (!fresh.locked) myEntry(fresh).lineup = myEntry(view.league).lineup;
       view.league = fresh;
-      const editing = view.tab === 'lineup' && !fresh.locked;
+      const editing = !fresh.locked && (view.tab === 'lineup' || view.unsavedScoring);
       const busy = document.querySelector('dialog[open]');
       if (!busy && (!editing || wasLocked !== fresh.locked)) paintLeague();
     } catch { /* the next refresh will try again */ }
@@ -313,7 +319,7 @@ function paintLeague() {
     league.mode === 'replay' && replayBar(league),
     h('nav', { class: 'tabs', 'aria-label': 'League' }, TABS.map(([id, label]) => h('button', {
       id: `tab-${id}`, 'aria-current': view.tab === id ? 'page' : null,
-      onclick: () => { view.tab = id; view.shownUser = me.user.id; paintLeague(); },
+      onclick: () => { view.tab = id; view.unsavedScoring = false; view.shownUser = me.user.id; paintLeague(); },
     }, label))),
     panel);
   if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
@@ -350,11 +356,11 @@ function replayBar(league) {
   const next = league.revealed + 1;
   const label = `Play the ${next === 3 ? 'Conference Championships' : `${ROUND_LABELS[next - 1]}${next < 3 ? ' round' : ''}`}`;
   return h('div', { class: `replay r${next}` },
-    h('span', {}, h('strong', {}, `Up next: ${next}x points`), ' ',
+    h('span', {}, h('strong', {}, `Up next: ${multiplier(next - 1)} points`), ' ',
       !league.revealed && 'Lineups lock for everyone once this is played.'),
     isOwner()
       ? h('button', { onclick: (e) => askNextRound(e.target, league, label) }, label)
-      : h('span', {}, 'The league owner starts each round.'));
+      : h('span', {}, 'The commissioner starts each round.'));
 }
 
 async function askNextRound(button, league, label) {
@@ -488,15 +494,18 @@ function poolList() {
   const search = plain(view.search.trim());
   const chosen = new Set(Object.values(myLineup()).map((p) => p.id));
   const matches = view.pool.filter((p) => (!eligible || eligible.includes(p.pos))
+    && (!p.out || search) // eliminated players only turn up when someone looks for them
     && (!view.team || p.teamId === view.team)
-    && (!search || plain(p.name).includes(search)));
+    && (!search || plain(p.name).includes(search)))
+    .sort((a, b) => a.out - b.out);
   if (!matches.length) return h('p', { class: 'empty' }, 'No players match. Try another position, team or spelling.');
   return h('div', {},
     h('ul', { class: 'pool' }, matches.slice(0, view.limit).map((p) => h('li', {},
-      h('button', { disabled: chosen.has(p.id), onclick: () => pick(p) },
+      h('button', { disabled: p.out || chosen.has(p.id), onclick: () => pick(p) },
         h('span', { class: 'pos' }, p.pos), face(p),
         h('span', { class: 'who-is' }, h('strong', {}, p.name),
-          h('small', {}, teamLine(p), p.injury && h('span', { class: 'warn' }, ` · ${p.injury}`))),
+          p.out ? h('small', { class: 'warn' }, `${view.league.teams[p.teamId].nickname} ${view.league.mode === 'live' ? 'are out of the playoff race' : 'missed the playoffs'}`)
+            : h('small', {}, teamLine(p), p.injury && h('span', { class: 'warn' }, ` · ${p.injury}`))),
         h('span', { class: 'avg' }, chosen.has(p.id) ? 'Picked'
           : p.pos === 'DEF' ? [h('strong', {}, p.allowed ?? '–'), h('small', {}, 'allowed/gm')]
             : [h('strong', {}, (p.ppg ?? 0).toFixed(1)), h('small', {}, 'pts/gm')]))))),
@@ -559,7 +568,7 @@ function scorecard() {
     h('div', { class: 'card', role: 'table', 'aria-label': `${entry.username}'s scorecard` },
       h('div', { class: 'row head', role: 'row' },
         h('span', { role: 'columnheader' }, 'Player'),
-        ROUND_LABELS.map((name, i) => h('span', { class: `r${i + 1}`, role: 'columnheader' }, h('strong', {}, `${i + 1}x`), h('small', {}, name))),
+        ROUND_LABELS.map((name, i) => h('span', { class: `r${i + 1}`, role: 'columnheader' }, h('strong', {}, multiplier(i)), h('small', {}, name))),
         h('span', { role: 'columnheader', class: 'sum' }, 'Total')),
       slots().map((slot) => {
         const p = entry.lineup[slot.id];
@@ -597,7 +606,7 @@ function playerState(p) {
 
 function showBreakdown(player, round, index) {
   const fmt = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/0$/, ''));
-  const multiplied = Math.round(round.raw * (index + 1) * 100) / 100;
+  const multiplied = Math.round(round.raw * view.league.scoring[`round${index + 1}`] * 100) / 100;
   const dialog = h('dialog', { onclose: () => dialog.remove() },
     h('form', { method: 'dialog' },
       h('h2', {}, player.name),
@@ -605,7 +614,7 @@ function showBreakdown(player, round, index) {
       round.items.length
         ? h('dl', { class: 'breakdown' }, round.items.map((i) => [h('dt', {}, i.label), h('dd', {}, fmt(i.pts))]),
           h('dt', { class: 'line' }, 'Game score'), h('dd', { class: 'line' }, fmt(round.raw)),
-          h('dt', {}, `Times ${index + 1}`), h('dd', {}, fmt(multiplied)),
+          h('dt', {}, `Times ${view.league.scoring[`round${index + 1}`]}`), h('dd', {}, fmt(multiplied)),
           h('dt', { class: 'final' }, 'Rounded down'), h('dd', { class: 'final' }, round.points))
         : h('p', {}, 'No stats yet.'),
       h('div', { class: 'actions' }, h('button', { class: 'primary' }, 'Close'))));
@@ -638,7 +647,7 @@ function standings() {
   const body = league.locked
     ? h('table', { class: 'standings' },
       h('thead', {}, h('tr', {}, h('th', {}, h('span', { class: 'sr' }, 'Rank')), h('th', {}, 'Player'),
-        ROUND_LABELS.map((n, i) => h('th', { class: 'num wide' }, `${i + 1}x`)),
+        ROUND_LABELS.map((n, i) => h('th', { class: 'num wide' }, multiplier(i))),
         h('th', { class: 'num' }, 'Alive'), h('th', { class: 'num' }, 'Total'))),
       h('tbody', {}, league.entries.map((e) => h('tr', { class: e.userId === me.user.id ? 'mine' : null },
         h('td', { class: 'rank' }, e.rank),
@@ -680,7 +689,7 @@ function games() {
   return h('div', { class: 'rounds' }, ROUND_LABELS.map((name, i) => {
     const list = league.games.filter((g) => g.round === i + 1);
     return list.length > 0 && h('section', {},
-      h('h2', { class: `round-title r${i + 1}` }, h('span', {}, name), h('span', {}, `${i + 1}x`)),
+      h('h2', { class: `round-title r${i + 1}` }, h('span', {}, name), h('span', {}, multiplier(i))),
       h('ul', {}, list.map((g) => h('li', { class: `game${g.state === 'in' ? ' on' : ''}` },
         side(g, 'away'), side(g, 'home'),
         h('small', {}, g.state !== 'pre' ? g.detail
@@ -691,22 +700,55 @@ function games() {
 // ---------- scoring rules ----------
 
 function rules() {
-  const s = me.rules.SCORING;
-  const per = (n) => `1 per ${Math.round(1 / n)}`;
+  const { league } = view;
+  const { SCORING, SCORING_GROUPS } = me.rules;
+  const canEdit = isOwner() && !league.locked;
+  const changed = SCORING_GROUPS.flatMap((g) => g.fields).filter((f) => league.scoring[f.key] !== SCORING[f.key]).length;
   const signed = (n) => (n > 0 ? `+${n}` : String(n));
-  const block = (title, rows) => h('section', {}, h('h2', {}, title),
-    h('dl', { class: 'breakdown' }, rows.map(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])));
+
+  const row = (group, f) => {
+    const value = league.scoring[f.key];
+    const usual = group.title === 'Round multipliers' ? `${SCORING[f.key]}x` : signed(SCORING[f.key]);
+    const note = value !== SCORING[f.key] && h('small', {}, ` usually ${usual}`);
+    if (!canEdit) {
+      return [h('dt', {}, f.label, note), h('dd', {}, group.title === 'Round multipliers' ? `${value}x` : signed(value))];
+    }
+    return [h('dt', {}, h('label', { for: `score-${f.key}` }, f.label), note),
+      h('dd', {}, h('input', {
+        id: `score-${f.key}`, name: f.key, type: 'number', step: 'any', required: true,
+        min: f.min ?? -100, max: f.max ?? 100, value,
+      }))];
+  };
+  const groups = h('div', { class: 'rule-grid' }, SCORING_GROUPS.map((group) => h('section', {},
+    h('h2', {}, group.title), h('dl', { class: 'breakdown' }, group.fields.map((f) => row(group, f))))));
+
+  const save = async (button, scoring, message) => run(button, async () => {
+    view.league = await api('PUT', `/leagues/${league.id}/scoring`, { scoring });
+    view.pool = await api('GET', `/leagues/${league.id}/pool`);
+    view.unsavedScoring = false;
+    paintLeague();
+    toast(message);
+  });
+  const submit = h('button', { class: 'primary', type: 'submit' }, 'Save scoring');
+
   return h('div', { class: 'rules' },
-    climb(),
-    h('p', { class: 'lead' }, "Each player's game score is multiplied by the round, then rounded down to a whole number. Once a player's team loses, that player stops scoring. A 1 seed sits out the Wild Card round and scores nothing that week, then comes in at 2x."),
-    h('div', { class: 'rule-grid' },
-      block('Passing', [['Yards', per(s.passYard)], ['Touchdown', signed(s.passTD)], ['Interception', signed(s.interception)]]),
-      block('Rushing and receiving', [['Yards', per(s.rushYard)], ['Catch', signed(s.reception)], ['Touchdown', signed(s.rushTD)], ['Return touchdown', signed(s.returnTD)]]),
-      block('Anyone', [['2-point conversion', signed(s.twoPoint)], ['Lost fumble', signed(s.fumbleLost)], ['Own fumble recovered for a TD', signed(s.ownFumbleTD)]]),
-      block('Kicker', [['Field goal', `Yards ÷ ${Math.round(1 / s.fieldGoalYard)}`], ['Extra point', signed(s.extraPoint)], ['Missed field goal or extra point', signed(s.missedKick)]]),
-      block('Defense and special teams', [['Sack', signed(s.defSack)], ['Interception', signed(s.defInterception)], ['Fumble recovery', signed(s.defFumbleRecovery)], ['Touchdown', signed(s.defTD)], ['Safety', signed(s.defSafety)], ['Blocked kick', signed(s.defBlockedKick)], ['2-point return', signed(s.defTwoPointReturn)]]),
-      block('Defense: points allowed', [['Shutout', signed(s.defShutout)], ['Each point allowed', signed(s.defPointAllowed)], ['Lowest it can go', signed(s.defAllowedMinimum)],
-        ...[10, 20, 30].map((n) => [`Example: ${n} allowed`, signed(Math.round((s.defShutout + n * s.defPointAllowed) * 10) / 10)])])));
+    climb(league.scoring),
+    h('p', { class: 'lead' }, `Each player's game score is multiplied by the round, then rounded down to a whole number. Once a player's team loses, that player stops scoring. A 1 seed sits out the Wild Card round and scores nothing that week, then comes in at ${multiplier(1)}.`),
+    h('p', { class: 'notice' }, canEdit
+      ? "You're the commissioner, so you can change any value below until lineups lock. It applies to this league only."
+      : changed ? `The commissioner changed ${count(changed, 'value')} for this league.` : 'This league uses the standard scoring.'),
+    canEdit
+      ? h('form', {
+        oninput: () => { view.unsavedScoring = true; },
+        onsubmit(e) {
+          e.preventDefault();
+          const scoring = Object.fromEntries([...new FormData(e.target)].map(([key, value]) => [key, Number(value)]));
+          save(submit, scoring, 'Scoring saved for this league.');
+        },
+      }, groups, h('div', { class: 'actions save-bar' },
+        changed > 0 && h('button', { type: 'button', onclick: (e) => save(e.target, {}, 'Back to the standard scoring.') }, 'Reset to standard'),
+        submit))
+      : groups);
 }
 
 route();

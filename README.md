@@ -16,7 +16,7 @@ Pick one lineup for the whole NFL playoffs. The further your players' teams go, 
 - **Lock:** lineups lock at the first Wild Card kickoff and stay locked through the Super Bowl. Other people's picks are hidden until then.
 - **1 seeds:** they skip the Wild Card round, so their players score nothing that week and start at 2x.
 
-There are two kinds of league. **Live** leagues follow the current season and update every minute during games. **Replay** leagues use a past postseason (2021 onwards), and the league owner plays it one round at a time.
+There are two kinds of league. **Live** leagues follow the current season and update every minute during games. **Replay** leagues use a past postseason (2021 onwards), and the commissioner plays it one round at a time.
 
 ## Run it
 
@@ -54,14 +54,16 @@ If a friend forgets their password, run `npm run reset-password -- theirname`.
 
 ## Change the rules
 
-Every scoring value, lineup slot and multiplier is in [src/rules.js](src/rules.js). Edit it and restart: all games are scored again with the new values, and accounts, leagues and lineups are kept.
+The person who creates a league is its commissioner. They can change every scoring value and round multiplier in the league's **Scoring** tab until lineups lock. It only affects that league.
+
+The standard values and the lineup slots are in [src/rules.js](src/rules.js). Changing a standard value there also changes it in existing leagues, unless their commissioner set it.
 
 ## How it works
 
 | File | Job |
 | --- | --- |
-| `src/rules.js` | Scoring values, slots, multipliers |
-| `src/boxscore.js` | Turns a box score and play list into fantasy points |
+| `src/rules.js` | Standard scoring, slots, and the maths |
+| `src/boxscore.js` | Turns a box score and play list into countable stats |
 | `src/sync.js` | Downloads teams, rosters, schedule and box scores |
 | `src/game.js` | Leagues, lineup rules, locking, standings |
 | `src/server.js`, `src/auth.js`, `src/db.js` | Web server, accounts, SQLite storage |

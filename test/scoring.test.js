@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { finalPoints, pointsAllowedScore } from '../src/rules.js';
+import { SCORING, finalPoints, readScoring, scoreStats } from '../src/rules.js';
 import { normalizeName, scoreGame } from '../src/boxscore.js';
 
 const HOME = '1';
@@ -32,7 +32,11 @@ function summary({ home = [], away = [], homeScore = 0, awayScore = 0, scoring =
       ({ id, start: { team: { id: team } }, type: { text: type }, text })) }] },
   };
 }
-const raw = (game, id, lookup) => scoreGame(game, lookup).find((e) => e.id === id)?.raw;
+const raw = (game, id, lookup) => {
+  const entry = scoreGame(game, lookup).find((e) => e.id === id);
+  return entry && scoreStats(entry.stats).raw;
+};
+const pointsAllowedScore = (n) => scoreStats([{ key: 'defPointAllowed', n }]).raw;
 
 test('the multiplier applies before rounding down', () => {
   assert.equal(finalPoints(18.96, 1), 18);
@@ -133,4 +137,22 @@ test('names match across suffixes, accents and punctuation', () => {
   assert.equal(normalizeName('Odell Beckham Jr.'), normalizeName('Odell Beckham'));
   assert.equal(normalizeName("D'Andre Swift"), normalizeName('DAndre Swift'));
   assert.equal(normalizeName('Eddy Piñeiro'), normalizeName('Eddy Pineiro'));
+});
+
+test('custom scoring changes stats and multipliers', () => {
+  const custom = { ...SCORING, reception: 0.5, round4: 5, defPointAllowed: -1, defAllowedMinimum: -10 };
+  const stats = [{ key: 'reception', n: 7 }, { key: 'recYard', n: 60 }];
+  assert.equal(scoreStats(stats).raw, 13);
+  assert.equal(scoreStats(stats, custom).raw, 9.5);
+  assert.equal(finalPoints(9.5, 4, custom), 47);
+  assert.equal(scoreStats([{ key: 'defPointAllowed', n: 15 }], custom).raw, -5);
+});
+
+test('settings are checked, and only differences are kept', () => {
+  assert.deepEqual(readScoring({}), {});
+  assert.deepEqual(readScoring({ ...SCORING, passTD: 6 }), { passTD: 6 });
+  assert.deepEqual(readScoring({ reception: 0 }), { reception: 0 });
+  for (const bad of [null, [], { passTD: 'six' }, { passTD: 1e9 }, { passTD: NaN }, { round1: -1 }]) {
+    assert.throws(() => readScoring(bad), RangeError);
+  }
 });

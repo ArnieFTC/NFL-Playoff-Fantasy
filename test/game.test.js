@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDb } from '../src/db.js';
 import { createApp } from '../src/server.js';
-import { currentSeason, rescoreIfRulesChanged } from '../src/sync.js';
+import { currentSeason, reloadIfStatsChanged } from '../src/sync.js';
 
 const LIVE = currentSeason();
 const REPLAY = LIVE - 1;
 const HOUR = 3_600_000;
+const points = (n) => JSON.stringify([{ key: 'extraPoint', label: 'points', n }]);
 
 /**
  * A tiny postseason. Team 1 is the top seed (bye), then wins twice and reaches the Super Bowl.
@@ -18,8 +19,8 @@ function seed(db, season, { kickoff, state }) {
   for (const [id, seedNo, status] of [['1', 1, 'in'], ['2', 2, 'in'], ['3', 7, 'in'], ['9', 12, 'out']]) {
     team.run(season, id, `T${id}`, `Team ${id}`, `Team ${id}`, seedNo, status);
   }
-  const player = db.prepare(`INSERT INTO players (season, id, name, name_key, pos, team_id, ppg, games)
-    VALUES (?, ?, ?, ?, ?, ?, 10, 17)`);
+  const player = db.prepare(`INSERT INTO players (season, id, name, name_key, pos, team_id, games, season_stats)
+    VALUES (?, ?, ?, ?, ?, ?, 10, '[{"key":"reception","n":50}]')`);
   for (const t of ['1', '2', '3', '9']) {
     for (const pos of ['QB', 'RB', 'WR', 'TE', 'K', 'DEF']) player.run(season, `${pos}${t}`, `${pos} ${t}`, `${pos}${t}`, pos, t);
   }
@@ -30,12 +31,12 @@ function seed(db, season, { kickoff, state }) {
     game.run(season, id, round, kickoff + i * 168 * HOUR, home, away, done ? 20 : null, done ? 10 : null, state, done ? home : null);
   });
   if (!done) return;
-  const stat = db.prepare('INSERT INTO stats VALUES (?, ?, ?, ?, ?, ?, ?)');
-  stat.run(season, 'g1', 'QB2', 1, '2', 20.9, '[]');
-  stat.run(season, 'g2', 'QB2', 2, '2', 10.5, '[]');
-  stat.run(season, 'g2', 'RB1', 2, '1', 11.9, '[]');
-  stat.run(season, 'g3', 'RB1', 3, '1', 7.2, '[]');
-  stat.run(season, 'g4', 'RB1', 4, '1', 30.99, '[]');
+  const stat = db.prepare('INSERT INTO game_stats VALUES (?, ?, ?, ?, ?, ?)');
+  stat.run(season, 'g1', 'QB2', 1, '2', points(20.9));
+  stat.run(season, 'g2', 'QB2', 2, '2', points(10.5));
+  stat.run(season, 'g2', 'RB1', 2, '1', points(11.9));
+  stat.run(season, 'g3', 'RB1', 3, '1', points(7.2));
+  stat.run(season, 'g4', 'RB1', 4, '1', points(30.99));
 }
 
 async function start(t, { kickoff = Date.now() + 24 * HOUR } = {}) {
@@ -192,7 +193,7 @@ test('live league: points count while the game is still on', async (t) => {
   const id = await create(ann);
   await ann('PUT', `/api/leagues/${id}/lineup`, { lineup: { QB: 'QB2', K: 'K3' } });
   db.prepare("UPDATE games SET state = 'in', home_score = 7, away_score = 0 WHERE season = ? AND id = 'g1'").run(LIVE);
-  db.prepare('INSERT INTO stats VALUES (?, ?, ?, ?, ?, ?, ?)').run(LIVE, 'g1', 'QB2', 1, '2', 8.7, '[]');
+  db.prepare('INSERT INTO game_stats VALUES (?, ?, ?, ?, ?, ?)').run(LIVE, 'g1', 'QB2', 1, '2', points(8.7));
   const league = await view(ann, id);
   assert.equal(league.live, true);
   assert.equal(league.locked, true); // a game under way locks lineups even before the listed kickoff
@@ -207,10 +208,42 @@ test('changing the scoring code rescores games but keeps lineups', async (t) => 
   const ann = await player('ann');
   const id = await create(ann, 'replay');
   await ann('PUT', `/api/leagues/${id}/lineup`, { lineup: { QB: 'QB2' } });
-  assert.equal(rescoreIfRulesChanged(db), true);
-  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM stats').get().n, 0);
+  assert.equal(reloadIfStatsChanged(db), true);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM game_stats').get().n, 0);
   assert.equal(me(await view(ann, id), 'ann').filled, 1);
-  assert.equal(rescoreIfRulesChanged(db), false);
+  assert.equal(reloadIfStatsChanged(db), false);
+});
+
+test('the commissioner can change scoring until lock, for their league only', async (t) => {
+  const { player } = await start(t);
+  const ann = await player('ann');
+  const bob = await player('bob');
+  const id = await create(ann, 'replay');
+  const other = await create(ann, 'replay');
+  await bob('POST', '/api/join', { code: (await view(ann, id)).code });
+  await ann('PUT', `/api/leagues/${id}/lineup`, { lineup: { QB: 'QB2' } });
+  const save = (call, scoring) => call('PUT', `/api/leagues/${id}/scoring`, { scoring });
+
+  assert.equal((await save(bob, { extraPoint: 99 })).status, 403);
+  assert.equal((await save(ann, { extraPoint: 'lots' })).status, 400);
+  assert.equal((await save(ann, { extraPoint: 2, round1: 3, reception: 0.5 })).status, 200);
+  assert.equal((await view(bob, id)).scoring.round1, 3);
+  assert.equal((await view(ann, other)).scoring.round1, 1);
+  const average = async (league) => (await ann('GET', `/api/leagues/${league}/pool`)).body.find((p) => p.id === 'WR1').ppg;
+  assert.equal(await average(id), 2.5);
+  assert.equal(await average(other), 5);
+
+  await ann('POST', `/api/leagues/${id}/next-round`, { from: 0 });
+  assert.equal(me(await view(ann, id), 'ann').total, 125); // 20.9 x 2 x 3 = 125.4
+  assert.equal((await save(ann, { extraPoint: 50 })).status, 409);
+});
+
+test('eliminated players are listed but marked', async (t) => {
+  const { player } = await start(t);
+  const ann = await player('ann');
+  const { body: pool } = await ann('GET', `/api/leagues/${await create(ann)}/pool`);
+  assert.equal(pool.find((p) => p.id === 'RB9').out, true);
+  assert.equal(pool.find((p) => p.id === 'RB1').out, false);
 });
 
 test('leaving, removing and deleting', async (t) => {

@@ -4,7 +4,6 @@ import { readFileSync } from 'node:fs';
 import tls from 'node:tls';
 import { transaction } from './db.js';
 import { normalizeName, scoreGame } from './boxscore.js';
-import { SCORING as S, sumItems } from './rules.js';
 
 const SITE = 'https://site.api.espn.com/apis/site/v2/sports/football/nfl';
 const STANDINGS = 'https://site.api.espn.com/apis/v2/sports/football/nfl/standings';
@@ -146,28 +145,29 @@ function seasonTotals(categories, names) {
     return index < 0 ? 0 : categories.find((c) => c.name === category)?.values?.[index] ?? 0;
   };
   const counted = [
-    [get('passing', 'passingYards'), S.passYard],
-    [get('passing', 'passingTouchdowns'), S.passTD],
-    [get('passing', 'interceptions'), S.interception],
-    [get('rushing', 'rushingYards'), S.rushYard],
-    [get('rushing', 'rushingTouchdowns'), S.rushTD],
-    [get('receiving', 'receptions'), S.reception],
-    [get('receiving', 'receivingYards'), S.recYard],
-    [get('receiving', 'receivingTouchdowns'), S.recTD],
-    [get('rushing', 'rushingFumblesLost') + get('receiving', 'receivingFumblesLost'), S.fumbleLost],
-    [get('scoring', 'returnTouchdowns'), S.returnTD],
-    [get('scoring', 'totalTwoPointConvs'), S.twoPoint],
+    [get('passing', 'passingYards'), 'passYard'],
+    [get('passing', 'passingTouchdowns'), 'passTD'],
+    [get('passing', 'interceptions'), 'interception'],
+    [get('rushing', 'rushingYards'), 'rushYard'],
+    [get('rushing', 'rushingTouchdowns'), 'rushTD'],
+    [get('receiving', 'receptions'), 'reception'],
+    [get('receiving', 'receivingYards'), 'recYard'],
+    [get('receiving', 'receivingTouchdowns'), 'recTD'],
+    [get('rushing', 'rushingFumblesLost') + get('receiving', 'receivingFumblesLost'), 'fumbleLost'],
+    [get('scoring', 'returnTouchdowns'), 'returnTD'],
+    [get('scoring', 'totalTwoPointConvs'), 'twoPoint'],
     // Season stats only give distance ranges, so use a typical distance for each.
     [get('kicking', 'fieldGoalsMade1_19') * 18 + get('kicking', 'fieldGoalsMade20_29') * 25
       + get('kicking', 'fieldGoalsMade30_39') * 35 + get('kicking', 'fieldGoalsMade40_49') * 45
-      + get('kicking', 'fieldGoalsMade50') * 54, S.fieldGoalYard],
-    [get('kicking', 'fieldGoalAttempts') - get('kicking', 'fieldGoalsMade')
-      + get('kicking', 'extraPointAttempts') - get('kicking', 'extraPointsMade'), S.missedKick],
-    [get('kicking', 'extraPointsMade'), S.extraPoint],
+      + get('kicking', 'fieldGoalsMade50') * 54, 'fieldGoalYard'],
+    [get('kicking', 'fieldGoalAttempts') - get('kicking', 'fieldGoalsMade'), 'missedFieldGoal'],
+    [get('kicking', 'extraPointAttempts') - get('kicking', 'extraPointsMade'), 'missedExtraPoint'],
+    [get('kicking', 'extraPointsMade'), 'extraPoint'],
   ];
-  const games = get('general', 'gamesPlayed');
-  const points = sumItems(counted.map(([count, value]) => ({ pts: count * value })));
-  return { games, ppg: games ? Math.round((points / games) * 10) / 10 : 0 };
+  return {
+    games: get('general', 'gamesPlayed'),
+    stats: counted.filter(([n]) => n).map(([n, key]) => ({ key, n })),
+  };
 }
 
 const INACTIVE_GROUPS = {
@@ -220,7 +220,7 @@ export async function syncPlayers(db, season, { rosters }) {
             name: a.displayName, pos, teamId,
             injury: (reported !== 'Active' && reported) || INACTIVE_GROUPS[group.position] || null,
             headshot: a.headshot?.href ?? known?.headshot ?? null,
-            games: known?.games ?? 0, ppg: known?.ppg ?? 0,
+            games: known?.games ?? 0, stats: known?.stats ?? [],
           });
         }
       }
@@ -236,7 +236,7 @@ export async function syncPlayers(db, season, { rosters }) {
   for (const t of db.prepare('SELECT * FROM teams WHERE season = ?').all(season)) {
     players.set(`DEF-${t.id}`, {
       name: `${t.nickname} Defense`, pos: 'DEF', teamId: t.id,
-      headshot: t.logo, injury: null, ppg: null, games: null,
+      headshot: t.logo, injury: null, games: null, stats: [],
     });
   }
 
@@ -244,13 +244,13 @@ export async function syncPlayers(db, season, { rosters }) {
     // Anyone no longer listed keeps their row (they may be in a lineup) but leaves the pool.
     db.prepare("UPDATE players SET team_id = '' WHERE season = ?").run(season);
     const save = db.prepare(`
-      INSERT INTO players (season, id, name, name_key, pos, team_id, headshot, injury, ppg, games)
+      INSERT INTO players (season, id, name, name_key, pos, team_id, headshot, injury, games, season_stats)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (season, id) DO UPDATE SET name = excluded.name, name_key = excluded.name_key,
         pos = excluded.pos, team_id = excluded.team_id, headshot = excluded.headshot,
-        injury = excluded.injury, ppg = excluded.ppg, games = excluded.games`);
+        injury = excluded.injury, games = excluded.games, season_stats = excluded.season_stats`);
     for (const [id, p] of players) {
-      save.run(season, id, p.name, normalizeName(p.name), p.pos, p.teamId, p.headshot, p.injury, p.ppg, p.games);
+      save.run(season, id, p.name, normalizeName(p.name), p.pos, p.teamId, p.headshot, p.injury, p.games, JSON.stringify(p.stats));
     }
   });
   return failed;
@@ -264,11 +264,11 @@ export function saveGameStats(db, game, summary) {
   const scores = scoreGame(summary, (key, teamId) => find.get(season, key, teamId)?.id ?? null);
   if (!scores.length) throw new Error(`No box score yet for game ${game.id}`);
   transaction(db, () => {
-    db.prepare('DELETE FROM stats WHERE season = ? AND game_id = ?').run(season, game.id);
-    const save = db.prepare(`INSERT INTO stats (season, game_id, player_id, round, team_id, raw, items)
-      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    db.prepare('DELETE FROM game_stats WHERE season = ? AND game_id = ?').run(season, game.id);
+    const save = db.prepare(`INSERT INTO game_stats (season, game_id, player_id, round, team_id, stats)
+      VALUES (?, ?, ?, ?, ?, ?)`);
     for (const s of scores) {
-      save.run(season, game.id, s.id, game.round, s.teamId, s.raw, JSON.stringify(s.items));
+      save.run(season, game.id, s.id, game.round, s.teamId, JSON.stringify(s.stats));
     }
     db.prepare('UPDATE games SET stats_at = ?, stats_final = ? WHERE season = ? AND id = ?')
       .run(Date.now(), game.state === 'post' ? 1 : 0, season, game.id);
@@ -315,22 +315,22 @@ async function loadReplay(db, season) {
   if (n !== 13 || finals !== 13) throw new Error(`The ${season} postseason came back incomplete`);
   // The stats feed may list a player's latest team; the box scores know who they played for.
   db.prepare(`UPDATE players SET team_id = s.team_id
-    FROM (SELECT DISTINCT player_id, team_id FROM stats WHERE season = ?) AS s
+    FROM (SELECT DISTINCT player_id, team_id FROM game_stats WHERE season = ?) AS s
     WHERE players.season = ? AND players.id = s.player_id`).run(season, season);
   setMeta(db, `replay:${season}`, 'ready');
 }
 
-/** If the scoring code changed since the last run, drop saved stats so every game is scored again. */
-export function rescoreIfRulesChanged(db) {
+/** If the code that reads box scores changed since the last run, drop saved stats so every game is read again. */
+export function reloadIfStatsChanged(db) {
   const hash = createHash('sha256');
-  for (const file of ['rules.js', 'boxscore.js']) hash.update(readFileSync(new URL(file, import.meta.url)));
+  for (const file of ['sync.js', 'boxscore.js']) hash.update(readFileSync(new URL(file, import.meta.url)));
   const version = hash.digest('hex');
-  if (db.prepare("SELECT value FROM meta WHERE key = 'scoring'").get()?.value === version) return false;
+  if (db.prepare("SELECT value FROM meta WHERE key = 'stats-version'").get()?.value === version) return false;
   transaction(db, () => {
-    db.exec(`DELETE FROM stats;
+    db.exec(`DELETE FROM game_stats;
       UPDATE games SET stats_at = NULL, stats_final = 0;
       DELETE FROM meta WHERE key LIKE 'replay:%';`);
-    setMeta(db, 'scoring', version);
+    setMeta(db, 'stats-version', version);
   });
   return true;
 }
@@ -342,11 +342,11 @@ export function startLiveSync(db, log = console) {
   let playersAt = 0;
   let stopped = false;
   let timer;
-  rescoreIfRulesChanged(db);
+  reloadIfStatsChanged(db);
 
   async function tick() {
     try {
-      // Normally already downloaded; this refills replay leagues after a rescore.
+      // Normally already downloaded; this refills replay leagues after a reload.
       for (const l of db.prepare("SELECT DISTINCT season FROM leagues WHERE mode = 'replay'").all()) {
         await ensureReplay(db, l.season);
       }

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { openDb } from './db.js';
 import * as auth from './auth.js';
 import * as game from './game.js';
-import { ROUNDS, SCORING, SLOTS } from './rules.js';
+import { SCORING, SCORING_GROUPS, SLOTS } from './rules.js';
 import { currentSeason, ensureReplay, startLiveSync } from './sync.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -65,7 +65,7 @@ export function createApp(db, { loadReplay = ensureReplay } = {}) {
       leagues: user ? game.listLeagues(db, user.id) : [],
       season: currentSeason(),
       replaySeasons: replaySeasons(),
-      rules: { ROUNDS, SLOTS, SCORING },
+      rules: { SLOTS, SCORING, SCORING_GROUPS },
     }),
   };
 
@@ -90,6 +90,10 @@ export function createApp(db, { loadReplay = ensureReplay } = {}) {
     'PUT /api/leagues/:id/lineup': ({ user, league, body }) => {
       game.saveLineup(db, league, user.id, body.lineup);
       return game.getLeagueView(db, league, user.id);
+    },
+    'PUT /api/leagues/:id/scoring': ({ user, league, body }) => {
+      game.saveScoring(db, league, user.id, body.scoring);
+      return game.getLeagueView(db, game.getLeague(db, league.id, user.id), user.id);
     },
     'POST /api/leagues/:id/next-round': ({ user, league, body }) => {
       game.playNextRound(db, league, user.id, body.from);

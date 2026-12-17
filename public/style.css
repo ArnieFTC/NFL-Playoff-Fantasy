@@ -223,6 +223,11 @@ dialog h2 { margin-bottom: 6px; }
 /* scoring */
 .rules .climb { margin: 0 0 24px; max-width: 560px; }
 .rule-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 32px 48px; margin-top: 32px; }
+.rules .notice { margin-top: 20px; }
+.rules dt { align-self: center; }
+.rules dt label { font-weight: 400; }
+.rules dd input { width: 88px; padding: 6px 8px; text-align: right; }
+.save-bar { position: sticky; bottom: 0; background: var(--bg); padding: 14px 0; border-top: 1px solid var(--line); }
 
 @media (max-width: 860px) {
   main { padding: 24px 16px 64px; }
