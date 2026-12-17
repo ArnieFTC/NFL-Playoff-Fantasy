@@ -1,0 +1,14 @@
+{
+  "name": "nfl-playoff-fantasy",
+  "version": "1.0.0",
+  "description": "Pick one lineup for the whole NFL playoffs. Points multiply every round.",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.5" },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test",
+    "reset-password": "node scripts/reset-password.js"
+  }
+}
